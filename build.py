@@ -4,8 +4,23 @@ Usage: uv run --with pillow python build.py
 Copies each captioned page as a print PNG plus a web JPG and a thumbnail,
 and writes index.html. Sections and their source folders are listed below.
 """
-import html, os, re, shutil
+import csv, glob, html, os, re, shutil
 from PIL import Image
+
+INSP = os.path.expanduser("~/coloring-book/inspiration")
+DPI = 200                                  # print resolution of the Letter PDFs
+LETTER = (int(8.5 * DPI), int(11 * DPI))   # portrait, in pixels
+MARGIN = int(0.5 * DPI)
+
+
+def letter_page(im):
+    """Fit a page onto US Letter (orientation matched) with half-inch margins."""
+    W, H = LETTER if im.height >= im.width else LETTER[::-1]
+    scale = min((W - 2 * MARGIN) / im.width, (H - 2 * MARGIN) / im.height)
+    fit = im.resize((int(im.width * scale), int(im.height * scale)), Image.LANCZOS)
+    page = Image.new("L", (W, H), 255)
+    page.paste(fit.convert("L"), ((W - fit.width) // 2, (H - fit.height) // 2))
+    return page
 
 SRC = os.path.expanduser("~/coloring-book/images")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,10 +50,10 @@ for d in ("print", "web", "thumb"):
     shutil.rmtree(os.path.join(HERE, d), ignore_errors=True)
     os.makedirs(os.path.join(HERE, d))
 
-sections_html, nav = [], []
+sections_html, nav, published = [], [], {}
 total = 0
 for sid, name, blurb, folders in SECTIONS:
-    cards = []
+    cards, section_pages = [], []
     for folder in folders:
         for fn in sorted(os.listdir(os.path.join(SRC, folder))):
             if not fn.endswith("-captioned.png"):
@@ -48,18 +63,24 @@ for sid, name, blurb, folders in SECTIONS:
                 continue
             key = f"{sid}-{slug}"
             src = os.path.join(SRC, folder, fn)
-            shutil.copy(src, os.path.join(HERE, "print", key + ".png"))
             im = Image.open(src).convert("RGB")
+            lp = letter_page(im)
+            lp.save(os.path.join(HERE, "print", key + ".pdf"), resolution=DPI, quality=92)
+            section_pages.append(lp)
             w = im.copy(); w.thumbnail((1600, 1600)); w.save(os.path.join(HERE, "web", key + ".jpg"), quality=85)
             t = im.copy(); t.thumbnail((640, 640)); t.save(os.path.join(HERE, "thumb", key + ".jpg"), quality=80)
             title = html.escape(title_of(slug))
+            published[key] = title_of(slug)
             cards.append(
-                f'<figure><a href="web/{key}.jpg" class="open" data-print="print/{key}.png" data-title="{title}">'
+                f'<figure><a href="web/{key}.jpg" class="open" data-print="print/{key}.pdf" data-title="{title}">'
                 f'<img src="thumb/{key}.jpg" width="{t.width}" height="{t.height}" loading="lazy" alt="{title} coloring page"></a>'
-                f'<figcaption>{title} <a class="dl" href="print/{key}.png" download>⬇ print</a></figcaption></figure>')
+                f'<figcaption>{title} <a class="dl" href="print/{key}.pdf" download>⬇ print</a></figcaption></figure>')
             total += 1
+    allpdf = f"print/all-{sid}.pdf"
+    section_pages[0].save(os.path.join(HERE, allpdf), save_all=True, append_images=section_pages[1:], resolution=DPI, quality=92)
     nav.append(f'<a href="#{sid}">{html.escape(name)}</a>')
-    sections_html.append(f'<section id="{sid}"><h2>{html.escape(name)}</h2><p>{html.escape(blurb)}</p>'
+    sections_html.append(f'<section id="{sid}"><h2>{html.escape(name)}</h2><p>{html.escape(blurb)} '
+                         f'<a class="dl" href="{allpdf}" download>⬇ print all {len(cards)} (PDF)</a></p>'
                          f'<div class="grid">{"".join(cards)}</div></section>')
 
 page = f"""<!doctype html>
@@ -95,10 +116,10 @@ footer {{ text-align:center; padding:2rem 1rem 3rem; color:#777; font-size:.9rem
 </style></head><body>
 <header><h1>🦕 Dino Coloring Pages</h1>
 <p>{total} free coloring pages of real San Diego places, where dinosaurs have always lived.</p>
-<p>Tap a page to see it big; use <b>⬇ print</b> for the full-size file.</p></header>
+<p>Tap a page to see it big. <b>⬇ print</b> gives a PDF sized for US Letter paper.</p></header>
 <nav>{"".join(nav)}</nav>
 {"".join(sections_html)}
-<footer>Made with love in San Diego. Pages are AI-generated from real photos of each place; free for personal use.</footer>
+<footer>Made with love in San Diego. Pages are AI-generated from real photos of each place; free for personal use. <a href="credits.html">Photo credits</a>.</footer>
 <div id="lb" role="dialog" aria-modal="true"><img alt=""><div class="bar">
 <button id="prev" aria-label="Previous">‹</button><span id="lbt"></span>
 <a id="lbp" download>⬇ print</a><button id="next" aria-label="Next">›</button><button id="close">✕</button></div></div>
@@ -120,4 +141,27 @@ lb.addEventListener('touchend',e=>{{ if(x0===null) return; const dx=e.changedTou
 </script></body></html>
 """
 open(os.path.join(HERE, "index.html"), "w").write(page)
+
+src_rows = {}
+for f in glob.glob(os.path.join(INSP, "*", "SOURCES.tsv")):
+    folder = os.path.basename(os.path.dirname(f))
+    for r in csv.reader(open(f), delimiter="\t"):
+        if len(r) >= 5:
+            src_rows[f"{folder}/{r[0]}"] = r
+items = []
+for line in open(os.path.join(HERE, "page_sources.tsv")):
+    key, photo = line.rstrip("\n").split("\t")
+    if key.split("-", 1)[1] in EXCLUDE or key not in published:
+        continue
+    r = src_rows.get(photo)
+    if r:
+        t = html.escape(r[1].removeprefix("File:"))
+        items.append(f'<li><b>{html.escape(published[key])}</b>: based on <a href="{html.escape(r[2])}">{t}</a> '
+                     f'by {html.escape(r[4])}, {html.escape(r[3])}</li>')
+credits = (f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo credits · Dino Coloring Pages</title><style>body{{font-family:Georgia,serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5;background:#fbf8f1;color:#2b2b2b}} a{{color:#5b8c5a}}</style></head><body>
+<h1>Photo credits</h1><p>Each coloring page was drawn by an AI image model from a real photo of the place, then changed into line art with dinosaurs added.
+These are the photos the pages are based on, with their photographers and licenses. <a href="./">Back to the gallery</a>.</p>
+<ul>{"".join(sorted(items))}</ul></body></html>""")
+open(os.path.join(HERE, "credits.html"), "w").write(credits)
 print(total, "pages")
